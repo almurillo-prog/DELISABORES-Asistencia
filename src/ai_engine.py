@@ -94,6 +94,50 @@ def _detect_faces(gray):
     return cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(80, 80))
 
 
+def _represent_faces(frame):
+    """
+    Devuelve la lista de rostros detectados en el cuadro como
+    [{"embedding": ndarray, "facial_area": dict, "face_confidence": float}]
+    y una lista vacía si MediaPipe no detecta ningún rostro.
+
+    IMPORTANTE: se usa align=False. Con align=True (el valor por defecto de
+    DeepFace) la imagen se amplía con un borde negro y se entrega a MediaPipe
+    en BGR; en ese formato MediaPipe no detecta el rostro y DeepFace, en modo
+    tolerante, devuelve la IMAGEN COMPLETA (el fondo) como si fuera la cara.
+    Eso producía vectores basura y el sistema no reconocía a nadie.
+    """
+    try:
+        df = _get_deepface()
+        results = df.represent(
+            frame, model_name="ArcFace",
+            detector_backend="mediapipe",
+            enforce_detection=False,
+            align=False,
+        )
+    except Exception as e:
+        print(f"[ERROR REPRESENT] {e}")
+        return []
+
+    if not results:
+        return []
+
+    h, w = frame.shape[:2]
+    valid = []
+    for res in results:
+        area = res.get("facial_area") or {}
+        conf = float(res.get("face_confidence") or 0.0)
+        w_f, h_f = int(area.get("w", 0)), int(area.get("h", 0))
+        # Sin rostro detectado DeepFace devuelve todo el cuadro con confianza 0.
+        if conf <= 0 or w_f <= 0 or h_f <= 0 or (w_f >= w - 2 and h_f >= h - 2):
+            continue
+        valid.append({
+            "embedding": np.array(res["embedding"]),
+            "facial_area": area,
+            "face_confidence": conf,
+        })
+    return valid
+
+
 def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                      matching_threshold=None):
     """
@@ -150,7 +194,8 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
             _get_deepface()
             dummy = np.zeros((480, 640, 3), dtype=np.uint8)
             DeepFace.represent(dummy, model_name="ArcFace",
-                               detector_backend="mediapipe", enforce_detection=False)
+                               detector_backend="mediapipe", enforce_detection=False,
+                               align=False)
             load_state["done"] = True
         except Exception as exc:
             load_state["error"] = exc
@@ -284,10 +329,10 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                     if key == ord(' ') and not is_processing:
                         is_processing = True
                         try:
-                            res = DeepFace.represent(frame, model_name="ArcFace",
-                                                     detector_backend="mediapipe",
-                                                     enforce_detection=True)
-                            emb = np.array(res[0]["embedding"])
+                            detected = _represent_faces(frame)
+                            if not detected:
+                                raise RuntimeError("no se detecto el rostro")
+                            emb = detected[0]["embedding"]
 
                             duplicate = False
                             if enroll_stage == 0:
@@ -319,7 +364,8 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                             print(f"Error técnico en represent: {e}")
                             result_queue.put({
                                 "status": "info",
-                                "message": "No se pudo capturar el rostro. Intente de nuevo con mejor luz."
+                                "message": "No se detectó el rostro. Acérquese, mire al frente "
+                                           "y verifique la luz antes de volver a presionar ESPACIO."
                             })
                         is_processing = False
                 else:
@@ -374,10 +420,10 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                 # Recortar el rostro con Haar y usar "skip" producía embeddings
                 # incompatibles con los guardados en el registro.
                 if len(faces) > 0 and frame_counter % skip_frames == 0:
-                    results = DeepFace.represent(
-                        frame, model_name="ArcFace",
-                        detector_backend="mediapipe", enforce_detection=False
-                    )
+                    results = _represent_faces(frame)
+                    if not results:
+                        status_bar_msg = "ROSTRO NO DETECTADO · ACERQUESE O MEJORE LUZ"
+                        status_bar_msg_color = (0, 165, 255)
 
                     for face_result in results:
                         emb = np.array(face_result["embedding"])
