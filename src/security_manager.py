@@ -11,6 +11,10 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.backends import default_backend
 from cryptography.fernet import Fernet
 
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_KEY_PATH = os.path.join(BASE_DIR, 'data', 'security', 'secret.key')
+
+
 class SecurityManager:
     """
     Clase encargada de la gestión de llaves y criptografía simétrica.
@@ -18,9 +22,14 @@ class SecurityManager:
     de la aplicación.
     """
 
-    def __init__(self, key_path='data/security/secret.key'):
+    def __init__(self, key_path=None):
         """Configura ruta de secret.key, invoca inicialización segura y monta la suite de cifrado Fernet.
         RNF-05, RNF-06, RNF-07 """
+        if not key_path:
+            key_path = DEFAULT_KEY_PATH
+        elif not os.path.isabs(key_path):
+            # Las rutas relativas se resuelven contra la raíz del proyecto.
+            key_path = os.path.join(BASE_DIR, key_path)
         self.key_path = key_path
         self.key = self._initialize_key()
         self.cipher_suite = Fernet(self.key)
