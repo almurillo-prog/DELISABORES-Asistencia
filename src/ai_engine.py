@@ -44,8 +44,9 @@ CONFIG = {
     "skip_frames": 5,
     "enroll_dup_threshold": 0.78,
     "matching_level_threshold": 0.75,
+    "presence_sim": 0.50,
     "cooldown_sec": 8,
-    "absence_reset_sec": 6,
+    "absence_reset_sec": 10,
     "min_seconds_between_events": 15,
     "debug_mode": False
 }
@@ -436,6 +437,9 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                         cv2.rectangle(display_frame, (x, y), (x + w_f, y + h_f), (0, 255, 0), 2)
 
                         best_dist, match_id, match_name = 0.0, None, None
+                        # Mejor similitud sin exigir el umbral: sirve para saber si la
+                        # persona sigue frente a la cámara aunque no se pueda marcar aún.
+                        best_any, any_id = 0.0, None
                         match_cargo = "Sin cargo"
                         match_dias = []
 
@@ -447,6 +451,9 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                                 vectors_to_check = v_arr if v_arr.ndim > 1 else [v_arr]
                                 for v_vec in vectors_to_check:
                                     sim = _cosine_similarity(emb, v_vec)
+                                    if sim > best_any:
+                                        best_any = sim
+                                        any_id = str(uid)
                                     if sim > threshold and sim > best_dist:
                                         best_dist = sim
                                         match_id = str(uid)
@@ -454,6 +461,12 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                                         match_cargo = data.get("cargo") or "Sin cargo"
                                         match_dias = data.get("dias") or []
 
+                        now = time.time()
+
+                        # NOTA: el control de presencia (last_seen) se actualiza
+                        # DESPUÉS de evaluar la marcación, nunca antes. Si se
+                        # actualizara antes, la diferencia de tiempo con el cuadro
+                        # anterior sería siempre 0 y la SALIDA nunca se re-armaría.
                         if match_id:
                             clean_name = _clean_text(match_name)
                             ml_pct = round(float(best_dist) * 100, 1)
@@ -537,6 +550,18 @@ def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
                         else:
                             status_bar_msg = "ROSTRO NO REGISTRADO"
                             status_bar_color = (0, 0, 255)
+
+                        # PRESENCIA: si el rostro se parece a un trabajador (aunque
+                        # esté por debajo del Matching Level mínimo), esa persona
+                        # sigue dentro de la cámara. Se marca la última vez que se
+                        # vio DESPUÉS de evaluar la marcación, para que la ausencia
+                        # se mida desde el último avistamiento real y la SALIDA
+                        # solo se re-arme cuando la persona se retira de verdad.
+                        if any_id and best_any >= CONFIG["presence_sim"]:
+                            p_any = presence_state.setdefault(any_id, {
+                                "armed": True, "last_seen": now, "last_event": 0.0
+                            })
+                            p_any["last_seen"] = now
 
                 cv2.putText(display_frame, status_bar_msg, (20, h - 15),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.75, status_bar_color, 2)
