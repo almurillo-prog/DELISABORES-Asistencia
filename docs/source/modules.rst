@@ -1,7 +1,7 @@
 Referencia Técnica de Módulos
 =============================
 
-Este documento detalla la arquitectura interna del prototipo, incluyendo la lógica de visión artificial, persistencia segura y gestión criptográfica.
+Este documento detalla la arquitectura interna del sistema DELISABORES, incluyendo la lógica de visión artificial, el registro de entradas y salidas, la persistencia segura y la gestión criptográfica.
 
 .. toctree::
    :maxdepth: 2
