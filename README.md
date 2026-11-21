@@ -127,3 +127,22 @@ El nivel obtenido se guarda en el historial y se muestra en pantalla al momento 
 ## 📄 Licencia
 
 Uso interno de DELISABORES. Los datos biométricos se procesan localmente bajo políticas de tratamiento de datos y consentimiento informado.
+
+## 📚 Documentación completa
+
+La documentación detallada está en la carpeta [`docs/`](docs/README.md):
+
+| Documento | Contenido |
+|-----------|-----------|
+| [Instalación y ejecución](docs/01-instalacion.md) | Requisitos, entorno virtual, arranque y errores comunes. |
+| [Arquitectura general](docs/02-arquitectura.md) | Componentes, flujo de datos, concurrencia y decisiones de diseño. |
+| [Referencia de módulos](docs/03-modulos.md) | Funciones y constantes de cada archivo del proyecto. |
+| [Seguridad y cifrado](docs/04-seguridad.md) | Fernet, HMAC-SHA256, PBKDF2, respaldo de llave y auditoría. |
+| [Flujo de asistencia](docs/05-asistencia.md) | Lógica de ENTRADA/SALIDA, presencia, Matching Level y calidad de imagen. |
+| [Guía de usuario](docs/06-guia-usuario.md) | Uso paso a paso de cada vista de la interfaz. |
+| [Datos y archivos](docs/07-datos.md) | Estructura de `data/`, formatos y columnas del CSV. |
+| [Pruebas y verificación](docs/08-pruebas.md) | Pruebas realizadas y resultados. |
+| [Solución de problemas](docs/09-problemas.md) | Preguntas frecuentes y errores comunes. |
+
+También están disponibles `docs/Manual de Usuario.pdf`, `docs/Informe Técnico.pdf`
+y la referencia de API generada con Sphinx en `docs/Documentación tcnica/`.
