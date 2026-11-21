@@ -1,33 +1,52 @@
 #.\src\ai_engine.py
 
 """
-MÓDULO: Motor de Inferencia (Side-Car Process)
-DESCRIPCIÓN: Pipeline de Visión Artificial aislado de la GUI. 
-Ejecuta captura, detección y reconocimiento para evitar bloqueos.
-CUMPLIMIENTO: RF-02, RF-03, RF-04, RF-05
+MÓDULO: Motor de Inferencia (Side-Car Process) - DELISABORES
+DESCRIPCIÓN: Pipeline de visión artificial aislado de la GUI. Ejecuta captura,
+detección, reconocimiento y registro de entradas/salidas del personal.
 """
+
 import os
+
+# Silencia logs de TensorFlow (también al ejecutar el motor de forma directa).
+os.environ.setdefault('TF_ENABLE_ONEDNN_OPTS', '0')
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
+
 import cv2
 import numpy as np
 import time
 import datetime
 import unicodedata
 import multiprocessing
-from deepface import DeepFace
 from src.security_manager import SecurityManager
-from src.persistence import PersistenceManager
-import psutil, time, datetime
+from src.persistence import PersistenceManager, DIAS_MAP
 
-# CONFIGURACIÓN CENTRALIZADA (Externalizada)
+import psutil
+
+# DeepFace se importa de forma perezosa: así la interfaz y la cámara abren
+# rápido y el modelo pesado se carga con un aviso visible para el usuario.
+DeepFace = None
+
+
+def _get_deepface():
+    global DeepFace
+    if DeepFace is None:
+        from deepface import DeepFace as _df
+        DeepFace = _df
+    return DeepFace
+
+# CONFIGURACIÓN CENTRALIZADA
 CONFIG = {
-    "brightness_min": 75,
-    "brightness_max": 230,
-    "sharpness_min": 45,
+    "brightness_min": 45,
+    "brightness_max": 235,
+    "sharpness_min": 20,
     "face_size_ratio": 0.11,
     "skip_frames": 5,
-    "enroll_dup_threshold": 0.70,
-    "attendance_match_threshold": 0.75,
-    "cooldown_sec": 6,
+    "enroll_dup_threshold": 0.78,
+    "matching_level_threshold": 0.75,
+    "cooldown_sec": 8,
+    "absence_reset_sec": 6,
+    "min_seconds_between_events": 15,
     "debug_mode": False
 }
 
@@ -36,243 +55,466 @@ DEBUG_MODE = CONFIG["debug_mode"]
 
 def _clean_text(text):
     """Elimina tildes y eñes para compatibilidad con OpenCV."""
-    if not text: return ""
+    if not text:
+        return ""
     return ''.join(
         c for c in unicodedata.normalize('NFD', text)
         if unicodedata.category(c) != 'Mn'
     ).replace('ñ', 'n').replace('Ñ', 'N').replace('á', 'a')
 
-def ai_camera_worker(mode, name, code, active_class_id, active_class_name, allowed_students, result_queue, stop_event):
+
+def _cosine_similarity(a, b):
+    """Similitud coseno entre dos embeddings faciales."""
+    a = np.asarray(a, dtype=np.float32)
+    b = np.asarray(b, dtype=np.float32)
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    if denom == 0:
+        return 0.0
+    return float(np.dot(a, b) / denom)
+
+
+_FACE_CASCADE = None
+
+
+def _get_face_cascade():
+    """Carga una sola vez el detector Haar de OpenCV (mucho más rápido que DeepFace por frame)."""
+    global _FACE_CASCADE
+    if _FACE_CASCADE is None:
+        cascade_path = os.path.join(cv2.data.haarcascades,
+                                    "haarcascade_frontalface_default.xml")
+        _FACE_CASCADE = cv2.CascadeClassifier(cascade_path)
+    return _FACE_CASCADE
+
+
+def _detect_faces(gray):
+    """Detección rápida de rostros para la vista previa de la cámara."""
+    cascade = _get_face_cascade()
+    if cascade.empty():
+        return []
+    return cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(80, 80))
+
+
+def ai_camera_worker(mode, name, code, cargo, dias, result_queue, stop_event,
+                     matching_threshold=None):
     """
-    OPTIMIZACIÓN DE RECURSOS: Reducción de resolución y FPS para cumplimiento RNF-03 
-    (Respuesta rápida) en hardware limitado. 
+    Worker de cámara para los modos 'enroll' y 'attendance'.
+
+    En modo 'attendance' reconoce a los trabajadores registrados y decide
+    automáticamente si la marcación corresponde a ENTRADA o SALIDA.
     """
     security = SecurityManager()
     persistence = PersistenceManager(security)
-    
-    cap = cv2.VideoCapture(0)
-    # === OPTIMIZACIÓN DE RESOLUCIÓN Y FPS ===
+
+    threshold = float(matching_threshold) if matching_threshold is not None \
+        else CONFIG["matching_level_threshold"]
+
+    win_title = "DELISABORES | REGISTRO DE TRABAJADOR" if mode == "enroll" \
+        else "DELISABORES | CONTROL DE ASISTENCIA"
+
+    # En Windows, DirectShow abre la cámara bastante más rápido que el backend por defecto.
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(0)
+
+    if not cap.isOpened():
+        result_queue.put({
+            "status": "error",
+            "message": "No se pudo abrir la cámara.\nVerifique que esté conectada y que ninguna otra aplicación la esté usando."
+        })
+        return
+
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     cap.set(cv2.CAP_PROP_FPS, 30)
-    # =========================================
-    
-    # Calibración inicial
-    for _ in range(5): cap.read()
+
+    import threading
+
+    # Ventana de carga inmediata: la cámara ya abrió, pero el modelo aún se está cargando.
+    loading = np.zeros((480, 640, 3), dtype=np.uint8)
+    cv2.putText(loading, "CARGANDO MODELO DE RECONOCIMIENTO...", (40, 220),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
+    cv2.putText(loading, "Por favor espere unos segundos", (150, 260),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+    cv2.imshow(win_title, loading)
+    cv2.waitKey(1)
+    result_queue.put({
+        "status": "info",
+        "message": "Cargando modelo de reconocimiento facial (puede tardar unos segundos)..."
+    })
+
+    load_state = {"done": False, "error": None}
+
+    def _load_model():
+        try:
+            _get_deepface()
+            dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+            DeepFace.represent(dummy, model_name="ArcFace",
+                               detector_backend="mediapipe", enforce_detection=False)
+            load_state["done"] = True
+        except Exception as exc:
+            load_state["error"] = exc
+
+    threading.Thread(target=_load_model, daemon=True).start()
+
+    spinner = 0
+    while not load_state["done"] and load_state["error"] is None and not stop_event.is_set():
+        loading = np.zeros((480, 640, 3), dtype=np.uint8)
+        puntos = "." * (spinner % 4)
+        cv2.putText(loading, f"CARGANDO MODELO DE RECONOCIMIENTO{puntos}",
+                    (40, 220), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        cv2.putText(loading, "La ventana se activara automaticamente al terminar",
+                    (60, 260), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
+        cv2.imshow(win_title, loading)
+        k = cv2.waitKey(200) & 0xFF
+        if k == 27 or cv2.getWindowProperty(win_title, cv2.WND_PROP_VISIBLE) < 1:
+            result_queue.put({"status": "cancelled"})
+            cap.release()
+            cv2.destroyAllWindows()
+            return
+        spinner += 1
+
+    if stop_event.is_set():
+        cap.release()
+        cv2.destroyAllWindows()
+        return
+
+    if load_state["error"] is not None:
+        result_queue.put({
+            "status": "error",
+            "message": f"No se pudo cargar el modelo de reconocimiento facial:\n{load_state['error']}"
+        })
+        cap.release()
+        cv2.destroyAllWindows()
+        return
+
+    for _ in range(3):
+        cap.read()
 
     enroll_vectors = []
     enroll_stage = 0
-    stages_text = ["Mire al frente  ", "Giro leve Izquierda  ", "Giro leve Derecha  "]
-    win_title = "REGISTRO BIOMETRICO" if mode == "enroll" else "CONTROL DE ASISTENCIA"
+    stages_text = ["Mire al frente", "Giro leve a la izquierda", "Giro leve a la derecha"]
     last_capture_time = 0
     is_processing = False
 
-    # Carga de perfiles
     all_profiles = persistence.load_profiles()
-    # Memoria de sesión para evitar registros duplicados
-    already_marked = persistence.get_already_marked_today(active_class_id)
-    session_cooldown = {} 
-    COOLDOWN_SEC = CONFIG["cooldown_sec"]  
-    frame_counter = 0  
-    skip_frames = CONFIG["skip_frames"]    
+
+    if mode == "attendance" and not all_profiles:
+        result_queue.put({
+            "status": "error",
+            "message": "No hay trabajadores registrados. Registre al menos uno primero."
+        })
+        cap.release()
+        cv2.destroyAllWindows()
+        return
+
+    already_marked = set()
+    today_status = persistence.get_today_status_map() if mode == "attendance" else {}
+    # Controla que una persona deba retirarse de la cámara antes de una nueva marcación.
+    presence_state = {}
+    COOLDOWN_SEC = CONFIG["cooldown_sec"]
+    frame_counter = 0
+    skip_frames = CONFIG["skip_frames"]
     last_time = time.time()
 
-    # WARM-UP
-    try:
-        dummy_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        DeepFace.represent(dummy_frame, model_name="ArcFace", detector_backend="mediapipe", enforce_detection=False)
-    except: pass
-    
     status_bar_msg = "ESPERANDO ROSTRO..."
     status_bar_color = (255, 255, 255)
 
     while not stop_event.is_set():
         ret, frame = cap.read()
-        if not ret: break
-        
+        if not ret:
+            break
+
         display_frame = frame.copy()
         h, w = frame.shape[:2]
         key = cv2.waitKey(1) & 0xFF
-        
+        now_dt = datetime.datetime.now()
+
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         brightness = gray.mean()
         sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
-        
+
         light_ok = CONFIG["brightness_min"] < brightness < CONFIG["brightness_max"]
         sharp_ok = sharpness > CONFIG["sharpness_min"]
 
         face_ready = False
-        try:
-            faces = DeepFace.extract_faces(frame, detector_backend="mediapipe", enforce_detection=True)
-            if faces and faces[0]["facial_area"]['w'] > (w * CONFIG["face_size_ratio"]):
-                face_ready = True
-        except Exception as e:
-            if "Face could not be detected" not in str(e):
-                print(f"[ERROR CRÍTICO DETECCIÓN] {e}")
+        faces = _detect_faces(gray)
+        if len(faces) > 0 and max(f[2] for f in faces) > (w * CONFIG["face_size_ratio"]):
+            face_ready = True
 
         if DEBUG_MODE:
-            print(f"[FRAME {frame_counter}] Luz:{brightness:.1f} | Enfoque:{sharpness:.1f} | Rostros:{len(faces) if 'faces' in locals() else 0} | Skip:{frame_counter % CONFIG['skip_frames']}")
-        
+            print(f"[FRAME {frame_counter}] Luz:{brightness:.1f} | Enfoque:{sharpness:.1f} | "
+                  f"Rostros:{len(faces)} | "
+                  f"Skip:{frame_counter % CONFIG['skip_frames']}")
+
         if not light_ok:
             status_color = (0, 165, 255)
-            cv2.putText(display_frame, "ADVERTENCIA: POCA LUZ", (20, h-60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
+            cv2.putText(display_frame, "ADVERTENCIA: POCA LUZ", (20, h-60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
         elif not sharp_ok:
             status_color = (0, 165, 255)
-            cv2.putText(display_frame, "ADVERTENCIA: ENFOQUE POBRE", (20, h-60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
+            cv2.putText(display_frame, "ADVERTENCIA: ENFOQUE POBRE", (20, h-60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
         else:
             status_color = (0, 255, 0) if face_ready else (0, 0, 255)
 
-        cv2.ellipse(display_frame, (w//2, h//2), (int(w*0.22), int(h*0.35)), 0, 0, 360, status_color, 2)
+        cv2.ellipse(display_frame, (w//2, h//2),
+                    (int(w*0.22), int(h*0.35)), 0, 0, 360, status_color, 2)
 
-        # --- LÓGICA DE ENROLAMIENTO ---
-        #RF-01 (Registro): Validación de unicidad biométrica.
-        #Si la similitud > 0.80, se rechaza para evitar colisiones de identidad.
-        
+        # Reloj y fecha en pantalla
+        fecha_txt = now_dt.strftime("%d/%m/%Y")
+        hora_txt = now_dt.strftime("%H:%M:%S")
+        dia_txt = DIAS_MAP[now_dt.weekday()].capitalize()
+        cv2.putText(display_frame, f"{fecha_txt}  {hora_txt}  {dia_txt}",
+                    (20, h - 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+        # ---------------- REGISTRO / ENROLAMIENTO ----------------
         if mode == "enroll":
             if enroll_stage < 3:
                 txt_stage = f"ETAPA {enroll_stage+1}/3: {stages_text[enroll_stage]}"
-                cv2.putText(display_frame, txt_stage, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
-                
-                if light_ok and sharp_ok and face_ready:
-                    cv2.putText(display_frame, "[PRESIONE ESPACIO PARA CAPTURAR]", (w//2 - 180, h-20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                    
+                cv2.putText(display_frame, txt_stage, (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+                cv2.putText(display_frame, f"TRABAJADOR: {_clean_text(name)}",
+                            (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+
+                if face_ready:
+                    cv2.putText(display_frame, "[PRESIONE ESPACIO PARA CAPTURAR]",
+                                (w//2 - 190, h-20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
                     if key == ord(' ') and not is_processing:
                         is_processing = True
                         try:
-                            res = DeepFace.represent(frame, model_name="ArcFace", detector_backend="mediapipe", enforce_detection=True)
+                            res = DeepFace.represent(frame, model_name="ArcFace",
+                                                     detector_backend="mediapipe",
+                                                     enforce_detection=True)
                             emb = np.array(res[0]["embedding"])
-                            
+
                             duplicate = False
                             if enroll_stage == 0:
                                 for uid, data in all_profiles.items():
                                     stored = data.get("vector")
-                                    if stored is None: stored = data.get(b"vector")
-                                    
+                                    if stored is None:
+                                        stored = data.get(b"vector")
                                     if stored is not None:
                                         search_list = np.array(stored)
-                                        if search_list.ndim == 1: search_list = [search_list]
+                                        if search_list.ndim == 1:
+                                            search_list = [search_list]
                                         for v in search_list:
-                                            v_arr = np.array(v)
-                                            dist = np.dot(emb, v_arr) / (np.linalg.norm(emb) * np.linalg.norm(v_arr))
-                                            print(f"[DEBUG] Comparando con {uid}: Similitud = {dist:.4f}")
-                                            if dist > CONFIG["enroll_dup_threshold"]: # Umbral anti-duplicados
-                                                print(f"!!! POSIBLE DUPLICADO DETECTADO: {dist:.4f}")
-                                                duplicate = True; break
-                                    if duplicate: break
-                            
+                                            sim = _cosine_similarity(emb, v)
+                                            print(f"[DEBUG] Comparando con {uid}: Similitud = {sim:.4f}")
+                                            if sim > CONFIG["enroll_dup_threshold"]:
+                                                print(f"!!! POSIBLE DUPLICADO DETECTADO: {sim:.4f}")
+                                                duplicate = True
+                                                break
+                                    if duplicate:
+                                        break
+
                             if duplicate:
-                                result_queue.put("DUPLICATE")
-                                break 
+                                result_queue.put({"status": "duplicate"})
+                                break
                             else:
                                 enroll_vectors.append(emb)
                                 enroll_stage += 1
                         except Exception as e:
                             print(f"Error técnico en represent: {e}")
+                            result_queue.put({
+                                "status": "info",
+                                "message": "No se pudo capturar el rostro. Intente de nuevo con mejor luz."
+                            })
                         is_processing = False
                 else:
                     msg = "ACERQUESE O MEJORE LUZ" if not face_ready else "ESTABILICE LA CAMARA"
-                    cv2.putText(display_frame, msg, (20, h-20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                    cv2.putText(display_frame, msg, (20, h-20),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
             else:
                 current_registry = persistence.load_profiles()
                 final_vector = np.mean(enroll_vectors, axis=0).astype(np.float32)
                 final_vector = final_vector / np.linalg.norm(final_vector)
-                
+
                 current_registry[str(code)] = {
                     "nombre": name,
                     "vector": final_vector,
-                    "fecha_registro": (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S")
+                    "cargo": cargo or "Sin cargo",
+                    "dias": list(dias) if dias else [],
+                    "fecha_registro": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
                 }
                 if persistence.save_profiles(current_registry):
-                    result_queue.put("SUCCESS")
-                    enroll_vectors = [] 
+                    result_queue.put({
+                        "status": "enrolled",
+                        "nombre": name,
+                        "codigo": str(code),
+                        "cargo": cargo or "Sin cargo",
+                    })
+                    enroll_vectors = []
                     enroll_stage = 0
+                else:
+                    result_queue.put({
+                        "status": "error",
+                        "message": "No se pudo guardar el perfil biométrico."
+                    })
                 break
 
-        # --- LÓGICA DE ASISTENCIA ---
-        #Previene que el mismo rostro sea reconocido como 'nuevo' por micro-movimientos.
-        
+        # ---------------- CONTROL DE ASISTENCIA ----------------
         elif mode == "attendance":
-            cv2.putText(display_frame, f"CLASE: {active_class_name}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
+            cv2.putText(display_frame, "DELISABORES · ENTRADAS Y SALIDAS",
+                        (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
+            cv2.putText(display_frame,
+                        f"Matching Level minimo: {threshold*100:.0f}%",
+                        (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2)
             cv2.rectangle(display_frame, (0, h - 50), (w, h), (0, 0, 0), -1)
 
             try:
-                faces = DeepFace.extract_faces(frame, detector_backend="mediapipe", enforce_detection=False)
-                if not faces:
-                    status_bar_msg, status_bar_color = "CAMARA VACIA", (200, 200, 200)
-
-                for face_data in faces:
-                    facial_area = face_data["facial_area"]
-                    x, y, w_f, h_f = facial_area['x'], facial_area['y'], facial_area['w'], facial_area['h']
-                    
+                for (x, y, w_f, h_f) in faces:
                     cv2.rectangle(display_frame, (x, y), (x + w_f, y + h_f), (0, 255, 0), 2)
 
-                    if w_f > (w * CONFIG["face_size_ratio"]) and frame_counter % CONFIG["skip_frames"] == 0:
-                        res = DeepFace.represent(frame[y:y+h_f, x:x+w_f], model_name="ArcFace", detector_backend="skip", enforce_detection=False)
-                        emb = np.array(res[0]["embedding"])
+                if len(faces) == 0:
+                    status_bar_msg, status_bar_color = "CAMARA VACIA", (200, 200, 200)
+
+                # El reconocimiento se hace sobre el cuadro completo con MediaPipe.
+                # Recortar el rostro con Haar y usar "skip" producía embeddings
+                # incompatibles con los guardados en el registro.
+                if len(faces) > 0 and frame_counter % skip_frames == 0:
+                    results = DeepFace.represent(
+                        frame, model_name="ArcFace",
+                        detector_backend="mediapipe", enforce_detection=False
+                    )
+
+                    for face_result in results:
+                        emb = np.array(face_result["embedding"])
+                        area = face_result.get("facial_area", {})
+                        x = int(area.get("x", 0))
+                        y = int(area.get("y", 0))
+                        w_f = int(area.get("w", 0))
+                        h_f = int(area.get("h", 0))
+
+                        cv2.rectangle(display_frame, (x, y), (x + w_f, y + h_f), (0, 255, 0), 2)
+
                         best_dist, match_id, match_name = 0.0, None, None
-                        
+                        match_cargo = "Sin cargo"
+                        match_dias = []
+
                         for uid, data in all_profiles.items():
-                            stored = data.get("vector") if data.get("vector") is not None else data.get(b"vector")
+                            stored = data.get("vector") if data.get("vector") is not None \
+                                else data.get(b"vector")
                             if stored is not None:
                                 v_arr = np.array(stored)
                                 vectors_to_check = v_arr if v_arr.ndim > 1 else [v_arr]
                                 for v_vec in vectors_to_check:
-                                    v_vec_arr = np.array(v_vec)
-                                    dist = np.dot(emb, v_vec_arr) / (np.linalg.norm(emb) * np.linalg.norm(v_vec_arr))
-                                    if dist > CONFIG["attendance_match_threshold"] and dist > best_dist: # Umbral de asistencia
-                                        best_dist, match_id, match_name = dist, uid, data.get("nombre")
-                        
+                                    sim = _cosine_similarity(emb, v_vec)
+                                    if sim > threshold and sim > best_dist:
+                                        best_dist = sim
+                                        match_id = str(uid)
+                                        match_name = data.get("nombre")
+                                        match_cargo = data.get("cargo") or "Sin cargo"
+                                        match_dias = data.get("dias") or []
+
                         if match_id:
                             clean_name = _clean_text(match_name)
-                            confianza_vip = round(float(best_dist), 2)
+                            ml_pct = round(float(best_dist) * 100, 1)
                             now = time.time()
-                            last_log = session_cooldown.get(match_id, 0)
 
-                            if str(match_id) in already_marked or (now - last_log < CONFIG["cooldown_sec"]):
-                                status_bar_msg = f"{clean_name} (Ya registrado - Cooldown)"
+                            # Una persona debe retirarse de la cámara y volver a aparecer
+                            # para que se registre una nueva marcación (por ejemplo, la salida).
+                            pstate = presence_state.setdefault(match_id, {
+                                "armed": True, "last_seen": 0.0, "last_event": 0.0
+                            })
+                            previous_seen = pstate["last_seen"]
+                            if not pstate["armed"] and previous_seen and \
+                                    (now - previous_seen) > CONFIG["absence_reset_sec"]:
+                                pstate["armed"] = True
+                            pstate["last_seen"] = now
+
+                            cv2.putText(display_frame, f"{clean_name} ({ml_pct:.1f}%)",
+                                        (x, max(y - 10, 20)), cv2.FONT_HERSHEY_SIMPLEX,
+                                        0.55, (0, 255, 0), 2)
+
+                            state = today_status.get(match_id, {"entrada": None, "salida": None})
+                            if not state.get("entrada"):
+                                tipo = "ENTRADA"
+                            elif not state.get("salida"):
+                                tipo = "SALIDA"
+                            else:
+                                tipo = None
+
+                            if tipo is None:
+                                status_bar_msg = f"{clean_name} · JORNADA COMPLETADA"
                                 status_bar_color = (255, 255, 0)
-                            elif str(match_id) in allowed_students:
-                                success = persistence.log_attendance({
-                                    "codigo": str(match_id), 
-                                    "nombre": match_name, 
-                                    "confianza": confianza_vip,
-                                    "clase_id": active_class_id,  
-                                    "clase_nombre": active_class_name
-                                })
+                            elif not pstate["armed"]:
+                                entrada_txt = state.get("entrada") or ""
+                                status_bar_msg = (f"{clean_name} · ENTRADA {entrada_txt} registrada. "
+                                                  f"Retírese y vuelva para la SALIDA.")
+                                status_bar_color = (255, 255, 0)
+                            elif pstate["last_event"] and \
+                                    (now - pstate["last_event"] < CONFIG["min_seconds_between_events"]):
+                                restante = int(CONFIG["min_seconds_between_events"] - (now - pstate["last_event"]))
+                                status_bar_msg = f"{clean_name} · Espere {restante}s para otra marcación"
+                                status_bar_color = (255, 255, 0)
+                            else:
+                                success = persistence.log_attendance_event({
+                                    "codigo": match_id,
+                                    "nombre": match_name,
+                                    "cargo": match_cargo,
+                                    "matching_level": ml_pct,
+                                }, tipo)
+
                                 if success:
-                                    already_marked.add(str(match_id))
-                                    session_cooldown[match_id] = now
-                                    status_bar_msg = f"REGISTRADO: {clean_name} ({confianza_vip:.2f})"
-                                    status_bar_color = (0, 255, 0)
-                                    print(f"[ASISTENCIA] {clean_name} - Confianza: {confianza_vip}")
+                                    if tipo == "ENTRADA":
+                                        state["entrada"] = now_dt.strftime("%H:%M:%S")
+                                    else:
+                                        state["salida"] = now_dt.strftime("%H:%M:%S")
+                                    today_status[match_id] = state
+                                    already_marked.add(match_id)
+                                    pstate["armed"] = False
+                                    pstate["last_event"] = now
+
+                                    hora = now_dt.strftime("%H:%M:%S")
+                                    status_bar_msg = f"{tipo}: {clean_name} · {match_cargo} · ML {ml_pct:.1f}%"
+                                    status_bar_color = (0, 255, 0) if tipo == "ENTRADA" else (0, 200, 255)
+                                    print(f"[ASISTENCIA] {tipo} - {clean_name} - ML {ml_pct:.1f}%")
+
+                                    result_queue.put({
+                                        "status": "success",
+                                        "tipo": tipo,
+                                        "codigo": match_id,
+                                        "nombre": match_name,
+                                        "cargo": match_cargo,
+                                        "matching_level": ml_pct,
+                                        "hora": hora,
+                                    })
                                 else:
                                     status_bar_msg = f"Error al guardar: {clean_name}"
                                     status_bar_color = (0, 0, 255)
-                            else:
-                                status_bar_msg = f"{clean_name}: NO MATRICULADO"
-                                status_bar_color = (0, 0, 255)
+
+                            if match_dias and DIAS_MAP[now_dt.weekday()] not in match_dias:
+                                status_bar_msg += " · DIA NO ASIGNADO"
+                                status_bar_color = (0, 165, 255)
                         else:
                             status_bar_msg = "ROSTRO NO REGISTRADO"
                             status_bar_color = (0, 0, 255)
-                
-                cv2.putText(display_frame, status_bar_msg, (20, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.8, status_bar_color, 2)
-            except: pass
+
+                cv2.putText(display_frame, status_bar_msg, (20, h - 15),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, status_bar_color, 2)
+            except Exception as e:
+                print(f"[ERROR ATTENDANCE] {e}")
+                status_bar_msg = "ERROR DE RECONOCIMIENTO"
+                status_bar_color = (0, 0, 255)
+                cv2.putText(display_frame, status_bar_msg, (20, h - 15),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, status_bar_color, 2)
 
         cv2.imshow(win_title, display_frame)
         if key == 27 or cv2.getWindowProperty(win_title, cv2.WND_PROP_VISIBLE) < 1:
-            result_queue.put("CANCELLED")
+            result_queue.put({"status": "cancelled"})
             break
 
-        # === LOG DE RENDIMIENTO POR FRAME (Activar solo en pruebas) ===
         if CONFIG["debug_mode"] and frame_counter % 10 == 0:
             now = time.time()
             delta = now - last_time
-            fps = 10 / delta if delta > 0 else 0  # Corregido: mide FPS real cada 10 frames
+            fps = 10 / delta if delta > 0 else 0
             cpu = psutil.cpu_percent(interval=0.01)
             ram_mb = psutil.virtual_memory().used / 1024 / 1024
             print(f"[PERF] CPU:{cpu:.1f}% | RAM:{ram_mb:.0f}MB | FPS_REAL:{fps:.1f}")
             last_time = now
         frame_counter += 1
-        
+
     cap.release()
     cv2.destroyAllWindows()
