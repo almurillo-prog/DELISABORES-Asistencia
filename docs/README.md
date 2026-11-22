@@ -28,6 +28,12 @@ Documentación completa del sistema de control de entrada y salida del personal 
 ## Documentos complementarios
 
 - `README.md` (raíz del proyecto): resumen general, stack tecnológico y flujo de uso.
-- `docs/Informe Técnico.pdf`: informe técnico del proyecto.
-- `docs/Manual de Usuario.pdf`: manual de usuario en PDF.
-- `docs/Documentación tcnica/`: documentación HTML generada con Sphinx (referencia de API).
+- **`Documentación Técnica - DELISABORES.docx`**: documento técnico completo (análisis,
+  arquitectura, módulos, modelo de datos, seguridad, pruebas y anexos).
+- **`Manual de Usuario - DELISABORES.docx`**: guía paso a paso para el usuario final.
+- `Informe Técnico - DELISABORES.docx`: informe ejecutivo/técnico resumido.
+- `Informe Técnico.pdf` y `Manual de Usuario.pdf`: versiones PDF anteriores.
+- `Documentación tcnica/`: documentación HTML generada con Sphinx (referencia de API).
+
+Los documentos Word se regeneran con `python docs/generar_docs_word.py`
+(manual y documentación técnica) y `python docs/generar_informe.py` (informe).
